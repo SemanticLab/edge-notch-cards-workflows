@@ -572,12 +572,16 @@ export async function findExistingBlocks(documentQid) {
 }
 
 // Add the statements and reference blocks the card's engineer and artists are
-// missing (see lib/personClaims.js). Never throws: returns
-// { applied, notes: [...], errors: [{ step, reason }] }.
-async function ensurePeopleForCard(wbEdit, cardId, front, back) {
-  const out = { applied: 0, notes: [], errors: [] }
+// missing (see lib/personClaims.js), and with collaborators: true the proposed
+// collaborator links as well. Never throws: returns
+// { applied, notes: [...], errors: [{ step, reason }], actions }.
+async function ensurePeopleForCard(wbEdit, cardId, front, back, { collaborators } = {}) {
+  const out = { applied: 0, notes: [], errors: [], actions: [] }
   try {
-    const actions = await ensureCardPeople({ wbEdit, ...cardPeopleParams(cardId, front, back), createEmployer: true })
+    const params = cardPeopleParams(cardId, front, back)
+    if (collaborators !== undefined) params.collaborators = collaborators
+    const actions = await ensureCardPeople({ wbEdit, ...params, createEmployer: true })
+    out.actions = actions
     for (const a of actions) {
       const step = `${a.kind} (${a.entity})`
       if (a.op === 'note') out.notes.push(step)
@@ -861,7 +865,9 @@ router.post('/mint-card', async (req, res) => {
     // already existed (which the app never wrote to) and cards without
     // collaborators (which never reach build-collaborators). The card itself is
     // already saved, so a failure here is reported as a warning, not an error.
+    // (When the card's relationships were already built, re-minting also repairs those links.)
     const personClaims = await ensurePeopleForCard(wbEdit, cardId, updatedFront, back ? { ...back, block_qid: backBlockQid } : null)
+    delete personClaims.actions
 
     console.log(`Mint card complete for ${cardId}: doc=${documentQid}${reusedDocument ? ' (reused)' : ''}, frontBlock=${frontBlockQid}, backBlock=${backBlockQid}, person statements added=${personClaims.applied}, failed=${personClaims.errors.length}`)
     res.json({
@@ -905,8 +911,8 @@ export async function findClaimGuid(entityQid, property, targetValue) {
 
 // POST /api/wikibase/build-collaborators
 // Body: { cardId }
-// Creates bidirectional P278 (proposed collaborator) claims between engineer and each minted back artist
-// with reference to the back block QID
+// Makes sure bidirectional P278 (proposed collaborator) claims exist between the engineer and each
+// minted back artist, with reference to the back block QID
 // Also makes sure the engineer and artists carry member of / role / part of
 // project (and the engineer street address / employer) with reference blocks
 router.post('/build-collaborators', async (req, res) => {
@@ -933,58 +939,18 @@ router.post('/build-collaborators', async (req, res) => {
       return res.status(400).json({ error: 'No minted artists found' })
     }
 
-    const skipped = []
-    const isDuplicateRefError = (err) => {
-      const msg = err?.message || String(err)
-      return msg.includes('reference with hash')
-    }
-    const runStep = async (description, fn) => {
-      try {
-        await fn()
-        return true
-      } catch (err) {
-        if (isDuplicateRefError(err)) {
-          const reason = err?.message || String(err)
-          console.warn(`Skipped step "${description}": ${reason}`)
-          skipped.push({ step: description, reason })
-          return false
-        }
-        throw err
-      }
-    }
-
-    let created = 0
-    for (const artistQid of artistQids) {
-      // artist -> proposed collaborator -> engineer (with reference to back block)
-      const a = await runStep(
-        `Add P278 claim on ${artistQid} -> ${engineerQid} (ref back block ${backBlockQid})`,
-        () => wbEdit.claim.create({
-          id: artistQid,
-          property: 'P278',
-          value: engineerQid,
-          references: [{ P26: backBlockQid }]  // reference block
-        })
-      )
-
-      // engineer -> proposed collaborator -> artist (with reference to back block)
-      const b = await runStep(
-        `Add P278 claim on ${engineerQid} -> ${artistQid} (ref back block ${backBlockQid})`,
-        () => wbEdit.claim.create({
-          id: engineerQid,
-          property: 'P278',
-          value: artistQid,
-          references: [{ P26: backBlockQid }]  // reference block
-        })
-      )
-
-      if (a && b) created++
-    }
-
-    // Statements + reference blocks on the engineer and every artist: member of
-    // (with role), part of project, street address, employer. Adds whatever is
-    // missing, so artists matched to existing items are covered too.
-    const personClaims = await ensurePeopleForCard(wbEdit, cardId, front, back)
-    skipped.push(...personClaims.errors)
+    // Proposed collaborator links in both directions (each citing the back
+    // block), plus member of / role / part of project / street address /
+    // employer on the engineer and every artist. Only what is missing is
+    // written, so building again never duplicates a link.
+    const result = await ensurePeopleForCard(wbEdit, cardId, front, back, { collaborators: true })
+    const skipped = result.errors
+    // Relationships newly completed for an artist in this run
+    const created = new Set(
+      result.actions
+        .filter(a => a.property === 'P278' && a.result === 'ok')
+        .map(a => a.role === 'artist' ? a.entity : a.detail)
+    ).size
 
     console.log(`Built ${created} collaborator relationships for ${cardId} (skipped ${skipped.length})`)
     res.json({ ok: true, created, skipped })

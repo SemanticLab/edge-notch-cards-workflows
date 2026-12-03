@@ -11,6 +11,9 @@
 //     P65 member of = Technical Services Program, P117 subject has role = artist,
 //         reference P26 = back block
 //     P11 part of project
+//   collaborators (only once the card's relationships have been built)
+//     P278 proposed collaborator, engineer -> artist and artist -> engineer,
+//         reference P26 = back block
 //
 // Everything here is "ensure": the entity is read first and only what is
 // missing gets written, so it is safe to run again on the same card. It is used
@@ -28,6 +31,9 @@ export const ROLE_ENGINEER = 'Q19081'
 export const ROLE_ARTIST = 'Q19157'
 const PROJECT = 'Q28603'               // E.A.T. Technical Services Program Edge-Notched Cards
 const PERSON = 'Q1'
+// An organisation can be the subject of a card. The team records those as
+// member of TSP with the role set to the kind of organisation.
+const ORG_ROLES = { Q1804: 'institution', Q19085: 'business' }
 const MONOLINGUAL_MAX = 400            // Wikibase limit for monolingual text
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
@@ -109,12 +115,17 @@ function simulateReference(claim, blockQid) {
   claim.references.push({ snaks: { P26: [{ datavalue: { value: { id: blockQid } } }] } })
 }
 
-function planMemberOf(entity, who, role, blockQid) {
+function planMemberOf(entity, who, role, roleName, blockQid) {
   const actions = []
-  const roleName = role === ROLE_ENGINEER ? 'engineer' : 'artist'
   const claims = claimsOf(entity, 'P65').filter(c => itemValue(c) === TSP)
 
-  let target = claims.find(c => qualifierItems(c, 'P117').includes(role))
+  let target = role ? claims.find(c => qualifierItems(c, 'P117').includes(role)) : claims[0]
+  if (!target && !role) {
+    const references = blockQid ? [{ P26: blockQid }] : undefined
+    actions.push({ op: 'create-claim', kind: `${who}: add member of`, entity: entity.id, property: 'P65', value: TSP, references })
+    simulateClaim(entity, 'P65', { id: TSP }, { references })
+    return actions
+  }
   if (!target) {
     const withoutRole = claims.find(c => qualifierItems(c, 'P117').length === 0)
     if (withoutRole) {
@@ -241,14 +252,44 @@ function planEmployer(entity, orgQid, orgEntity, blockQid, createEmployer) {
   }]
 }
 
+// One direction of a proposed collaborator link, citing the back block.
+function planCollaboratorLink(from, to, kindPrefix, blockQid) {
+  const claims = claimsOf(from, 'P278').filter(c => itemValue(c) === to.id)
+  if (claims.some(c => referenceBlocks(c).includes(blockQid))) return []
+  if (claims.length) {
+    simulateReference(claims[0], blockQid)
+    return [{
+      op: 'add-reference', kind: `${kindPrefix}: add reference block to proposed collaborator`,
+      entity: from.id, guid: claims[0].id, property: 'P278', block: blockQid, detail: to.id
+    }]
+  }
+  const references = [{ P26: blockQid }]
+  simulateClaim(from, 'P278', { id: to.id }, { references })
+  return [{
+    op: 'create-claim', kind: `${kindPrefix}: add proposed collaborator + reference block`,
+    entity: from.id, property: 'P278', value: to.id, references, detail: to.id
+  }]
+}
+
 const isPerson = (entity) => claimsOf(entity, 'P1').some(c => itemValue(c) === PERSON)
+const instanceOf = (entity) => claimsOf(entity, 'P1').map(itemValue).filter(Boolean)
 
 export function planEngineer(entity, { frontBlockQid, address, orgQid, orgEntity, createEmployer }) {
   if (!isPerson(entity)) {
-    return [{ op: 'note', kind: 'engineer: skipped (item is not a person)', entity: entity.id }]
+    const types = instanceOf(entity)
+    if (!types.length) {
+      return [{ op: 'note', kind: 'engineer: skipped (item has no instance of)', entity: entity.id }]
+    }
+    // An organisation is the subject of the card: no engineer role, no employer
+    const orgRole = types.find(t => ORG_ROLES[t]) || null
+    return [
+      ...planMemberOf(entity, 'organisation', orgRole, orgRole ? ORG_ROLES[orgRole] : null, frontBlockQid),
+      ...planPartOfProject(entity, 'organisation'),
+      ...planAddress(entity, address, frontBlockQid),
+    ]
   }
   return [
-    ...planMemberOf(entity, 'engineer', ROLE_ENGINEER, frontBlockQid),
+    ...planMemberOf(entity, 'engineer', ROLE_ENGINEER, 'engineer', frontBlockQid),
     ...planPartOfProject(entity, 'engineer'),
     ...planAddress(entity, address, frontBlockQid),
     ...planEmployer(entity, orgQid, orgEntity, frontBlockQid, createEmployer),
@@ -257,10 +298,11 @@ export function planEngineer(entity, { frontBlockQid, address, orgQid, orgEntity
 
 export function planArtist(entity, { backBlockQid }) {
   if (!isPerson(entity)) {
-    return [{ op: 'note', kind: 'artist: skipped (item is not a person)', entity: entity.id }]
+    const kind = instanceOf(entity).length ? 'artist: skipped (item is not a person)' : 'artist: skipped (item has no instance of)'
+    return [{ op: 'note', kind, entity: entity.id }]
   }
   return [
-    ...planMemberOf(entity, 'artist', ROLE_ARTIST, backBlockQid),
+    ...planMemberOf(entity, 'artist', ROLE_ARTIST, 'artist', backBlockQid),
     ...planPartOfProject(entity, 'artist'),
   ]
 }
@@ -320,19 +362,37 @@ export async function applyActions(wbEdit, actions, { pauseMs = 0 } = {}) {
 //   createEmployer: add the employer statement when the engineer lacks it. True
 //     while minting; false for the backfill, where a missing employer usually
 //     means someone changed it by hand.
+//   collaborators: also make sure the proposed collaborator links exist in both
+//     directions between the engineer and every artist, citing the back block.
+//   checkBlockLinks: only write to a person the card's block actually links to
+//     (P21). The card JSON can fall behind the wikibase when someone corrects a
+//     person there; without this check the backfill would write to the item the
+//     team replaced. Used by the backfill, not while minting.
 //   cache: Map of already-fetched entities. Only pass one for a dry run, where
 //     planned changes must be remembered instead of re-read.
 export async function ensureCardPeople({
   wbEdit, cardId, engineerQid, orgQid, address, frontBlockQid, backBlockQid,
-  artistQids = [], dryRun = false, createEmployer = true, cache = null, pauseMs = 0
+  artistQids = [], dryRun = false, createEmployer = true, collaborators = false,
+  checkBlockLinks = false, cache = null, pauseMs = 0
 }) {
   const artists = [...new Set(artistQids.filter(isQid))]
-  const wanted = [engineerQid, orgQid, ...artists].filter(isQid)
+  const blocks = checkBlockLinks ? [frontBlockQid, backBlockQid] : []
+  const wanted = [engineerQid, orgQid, ...artists, ...blocks].filter(isQid)
   const entities = cache || new Map()
-  const missing = wanted.filter(q => !entities.has(q))
-  if (missing.length) {
+  const load = async (qids) => {
+    const missing = qids.filter(q => isQid(q) && !entities.has(q))
+    if (!missing.length) return
     for (const [qid, entity] of await fetchEntities(missing)) entities.set(qid, entity)
   }
+  await load(wanted)
+  // Items each block links to, with merged items resolved to what they are now
+  const blockLinks = async (blockQid) => {
+    const ids = claimsOf(entities.get(blockQid) || {}, 'P21').map(itemValue).filter(Boolean)
+    await load(ids)
+    return new Set(ids.map(q => entities.get(q)?.id || q))
+  }
+  const frontLinks = checkBlockLinks ? await blockLinks(frontBlockQid) : null
+  const backLinks = checkBlockLinks ? await blockLinks(backBlockQid) : null
   // Two QIDs that resolve to the same item (a merge) must share one object so
   // planned changes are seen by both
   const byResolved = new Map()
@@ -347,8 +407,15 @@ export async function ensureCardPeople({
   const tag = (list, role, qid) => list.forEach(a => actions.push({ cardId, role, qid, ...a }))
 
   const engineer = isQid(engineerQid) ? get(engineerQid) : null
+  const engineerLinked = !frontLinks || (engineer && frontLinks.has(engineer.id))
   if (!engineer) {
     actions.push({ cardId, role: 'engineer', qid: engineerQid, op: 'note', kind: 'engineer: skipped (item no longer exists)', entity: engineerQid })
+  } else if (!engineerLinked) {
+    actions.push({
+      cardId, role: 'engineer', qid: engineerQid, op: 'note', entity: engineer.id,
+      kind: 'engineer: skipped (front block does not link this item; card data may be out of date)',
+      detail: `front block links: ${[...frontLinks].join(', ') || 'nothing'}`
+    })
   } else {
     tag(planEngineer(engineer, {
       frontBlockQid, address, orgQid, orgEntity: isQid(orgQid) ? get(orgQid) : null, createEmployer
@@ -362,7 +429,18 @@ export async function ensureCardPeople({
         actions.push({ cardId, role: 'artist', qid: artistQid, op: 'note', kind: 'artist: skipped (item no longer exists)', entity: artistQid })
         continue
       }
+      if (backLinks && !backLinks.has(artist.id)) {
+        actions.push({
+          cardId, role: 'artist', qid: artistQid, op: 'note', entity: artist.id,
+          kind: 'artist: skipped (back block does not link this item; card data may be out of date)'
+        })
+        continue
+      }
       tag(planArtist(artist, { backBlockQid }), 'artist', artistQid)
+      if (collaborators && engineer && engineerLinked && artist.id !== engineer.id) {
+        tag(planCollaboratorLink(engineer, artist, 'engineer', backBlockQid), 'engineer', engineerQid)
+        tag(planCollaboratorLink(artist, engineer, 'artist', backBlockQid), 'artist', artistQid)
+      }
     }
   }
 
@@ -380,6 +458,8 @@ export function cardPeopleParams(cardId, front, back) {
     frontBlockQid: front?.block_qid || null,
     backBlockQid: back?.block_qid || null,
     artistQids: (back?.entries || []).map(e => e.wikibase_person_qid).filter(Boolean),
+    // Only repair collaborator links on cards whose relationships were built
+    collaborators: !!(back?.collaborators_built || front?.collaborators_built),
   }
 }
 
@@ -434,12 +514,20 @@ export async function runBackfill({ wbEdit, dryRun = true, cardIds = null, start
     // changes. A real run re-reads each card's people just before writing.
     let cache = null
     if (dryRun) {
-      cache = await fetchEntities(minted.flatMap(p => [p.engineerQid, p.orgQid, ...p.artistQids]))
+      cache = await fetchEntities(minted.flatMap(p => [p.engineerQid, p.orgQid, ...p.artistQids, p.frontBlockQid, p.backBlockQid]))
+      // ...and everything the blocks link to, so merged items can be resolved
+      const linked = []
+      for (const p of minted) {
+        for (const b of [p.frontBlockQid, p.backBlockQid]) {
+          linked.push(...claimsOf(cache.get(b) || {}, 'P21').map(itemValue).filter(Boolean))
+        }
+      }
+      for (const [qid, entity] of await fetchEntities(linked.filter(q => !cache.has(q)))) cache.set(qid, entity)
     }
     for (const params of minted) {
       job.currentCard = params.cardId
       try {
-        const actions = await ensureCardPeople({ wbEdit, ...params, dryRun, createEmployer: false, cache, pauseMs })
+        const actions = await ensureCardPeople({ wbEdit, ...params, dryRun, createEmployer: false, checkBlockLinks: true, cache, pauseMs })
         job.actions.push(...actions)
       } catch (err) {
         job.actions.push({
