@@ -45,6 +45,11 @@ const hasUnmintedArtists = computed(() => {
   return entries.some(e => e.name && e.name !== 'null' && !e.wikibase_person_qid)
 })
 
+const hasMintedArtists = computed(() => {
+  const entries = localBack.value?.entries || []
+  return entries.some(e => e.wikibase_person_qid)
+})
+
 function addEntry() {
   if (!localBack.value) {
     localBack.value = { entries: [] }
@@ -250,6 +255,12 @@ function handleManualDocumentQid() {
       <!-- Build collaborator relationships button -->
       <div v-if="collaboratorsBuilt" class="mt-3 text-center text-sm text-green-600 font-medium">
         Collaborator relationships built
+      </div>
+      <!-- Nothing to build without artists; the engineer's statements and
+           reference blocks are written when the card is minted -->
+      <div v-else-if="documentQid && backBlockQid && !hasMintedArtists"
+           class="mt-3 text-center text-sm text-gray-500">
+        No collaborators on this card, so there are no relationships to build.
       </div>
       <button
         v-else

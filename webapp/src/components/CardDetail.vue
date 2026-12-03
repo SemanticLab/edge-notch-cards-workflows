@@ -398,7 +398,16 @@ async function onMintCard() {
       originalBack.value.block_qid = result.backBlockQid
     }
     const docNote = result.reusedDocument ? ' (existing)' : ''
-    showToast(`Minted card: doc=${result.documentQid}${docNote}, front block=${result.frontBlockQid}, back block=${result.backBlockQid}`, 'success')
+    const minted = `Minted card: doc=${result.documentQid}${docNote}, front block=${result.frontBlockQid}, back block=${result.backBlockQid}`
+    // The card is minted, but some statements / reference blocks on the
+    // engineer or artists could not be added. Minting again retries them.
+    const failed = result.personClaims?.errors || []
+    if (failed.length) {
+      const details = failed.map(s => `• ${s.step} — ${s.reason}`).join('\n')
+      showToast(`${minted}\nCould not add ${failed.length} statement(s) or reference block(s) on the people:\n${details}`, 'warning', 15000)
+    } else {
+      showToast(minted, 'success')
+    }
   } catch (err) {
     console.error('Failed to mint card:', err)
     showToast('Failed to mint card: ' + (err.message || 'Unknown error'), 'error')
@@ -465,7 +474,7 @@ async function onBuildCollaborators() {
     if (skipped.length) {
       const details = skipped.map(s => `• ${s.step} — ${s.reason}`).join('\n')
       showToast(
-        `Built ${result.created} collaborator relationship(s); skipped ${skipped.length} step(s) (duplicate references):\n${details}`,
+        `Built ${result.created} collaborator relationship(s); ${skipped.length} step(s) skipped or failed:\n${details}`,
         'warning',
         10000
       )

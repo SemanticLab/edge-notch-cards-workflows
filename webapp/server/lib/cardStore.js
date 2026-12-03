@@ -99,6 +99,13 @@ export function getBatchCounts() {
 }
 
 /**
+ * IDs of every indexed card.
+ */
+export function listAllCardIds() {
+  return cards.map(c => c.id);
+}
+
+/**
  * Initialize the card store by scanning front and back JSON directories.
  */
 export async function init(dataDir) {

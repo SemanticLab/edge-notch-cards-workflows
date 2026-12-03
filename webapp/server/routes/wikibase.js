@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSession } from '../lib/sessionStore.js'
 import * as cardStore from '../lib/cardStore.js'
+import { ensureCardPeople, cardPeopleParams, runBackfill, getBackfillStatus } from '../lib/personClaims.js'
 
 // S3 client for uploading files
 const s3 = new S3Client({
@@ -570,6 +571,26 @@ export async function findExistingBlocks(documentQid) {
   return blocks
 }
 
+// Add the statements and reference blocks the card's engineer and artists are
+// missing (see lib/personClaims.js). Never throws: returns
+// { applied, notes: [...], errors: [{ step, reason }] }.
+async function ensurePeopleForCard(wbEdit, cardId, front, back) {
+  const out = { applied: 0, notes: [], errors: [] }
+  try {
+    const actions = await ensureCardPeople({ wbEdit, ...cardPeopleParams(cardId, front, back), createEmployer: true })
+    for (const a of actions) {
+      const step = `${a.kind} (${a.entity})`
+      if (a.op === 'note') out.notes.push(step)
+      else if (a.result === 'ok') out.applied++
+      else if (a.result === 'error') out.errors.push({ step, reason: a.error })
+    }
+  } catch (err) {
+    out.errors.push({ step: 'Add person statements and reference blocks', reason: err?.message || String(err) })
+  }
+  if (out.errors.length) console.warn(`Person statements for ${cardId}: ${out.errors.length} failed`, out.errors)
+  return out
+}
+
 // POST /api/wikibase/mint-card
 // Body: { cardId }
 // Creates the document + front block + back block and uploads images/OCR to S3.
@@ -834,7 +855,15 @@ router.post('/mint-card', async (req, res) => {
       await cardStore.updateBack(cardId, updatedBack)
     }
 
-    console.log(`Mint card complete for ${cardId}: doc=${documentQid}${reusedDocument ? ' (reused)' : ''}, frontBlock=${frontBlockQid}, backBlock=${backBlockQid}`)
+    // ===== 7. STATEMENTS + REFERENCE BLOCKS ON THE ENGINEER AND ARTISTS =====
+    // Member of / role / part of project / street address / employer, each
+    // citing the block it came from. Covers people matched to items that
+    // already existed (which the app never wrote to) and cards without
+    // collaborators (which never reach build-collaborators). The card itself is
+    // already saved, so a failure here is reported as a warning, not an error.
+    const personClaims = await ensurePeopleForCard(wbEdit, cardId, updatedFront, back ? { ...back, block_qid: backBlockQid } : null)
+
+    console.log(`Mint card complete for ${cardId}: doc=${documentQid}${reusedDocument ? ' (reused)' : ''}, frontBlock=${frontBlockQid}, backBlock=${backBlockQid}, person statements added=${personClaims.applied}, failed=${personClaims.errors.length}`)
     res.json({
       ok: true,
       documentQid,
@@ -842,7 +871,8 @@ router.post('/mint-card', async (req, res) => {
       backBlockQid,
       reusedDocument,
       reusedFrontBlock: Boolean(existingFrontBlockQid),
-      reusedBackBlock: Boolean(existingBackBlockQid)
+      reusedBackBlock: Boolean(existingBackBlockQid),
+      personClaims
     })
   } catch (err) {
     console.error(`Failed to mint card ${cardId}:`, err.message)
@@ -877,7 +907,8 @@ export async function findClaimGuid(entityQid, property, targetValue) {
 // Body: { cardId }
 // Creates bidirectional P278 (proposed collaborator) claims between engineer and each minted back artist
 // with reference to the back block QID
-// Also adds P26 (reference block) references to existing P65 (member of) = Q24347 claims
+// Also makes sure the engineer and artists carry member of / role / part of
+// project (and the engineer street address / employer) with reference blocks
 router.post('/build-collaborators', async (req, res) => {
   const { cardId } = req.body
   const { wbEdit } = req.wbSession
@@ -888,7 +919,6 @@ router.post('/build-collaborators', async (req, res) => {
     const back = card.back
 
     const engineerQid = front?.wikibase_person_qid
-    const frontBlockQid = front?.block_qid
     const backBlockQid = back?.block_qid
 
     if (!engineerQid) return res.status(400).json({ error: 'Engineer not minted' })
@@ -950,55 +980,11 @@ router.post('/build-collaborators', async (req, res) => {
       if (a && b) created++
     }
 
-    // Add P26 (reference block) references to existing P65 = Q24347 claims
-    // Engineer: P65 = Q24347 gets reference P26 = front block QID
-    if (frontBlockQid) {
-      const engineerClaimGuid = await findClaimGuid(engineerQid, 'P65', 'Q24347')
-      if (engineerClaimGuid) {
-        await runStep(
-          `Add P26=${frontBlockQid} reference to engineer ${engineerQid} P65=Q24347 claim`,
-          () => wbEdit.reference.set({
-            guid: engineerClaimGuid,
-            snaks: { P26: frontBlockQid }
-          })
-        )
-        console.log(`Added P26=${frontBlockQid} reference to engineer ${engineerQid} P65 claim`)
-      } else {
-        console.warn(`No P65=Q24347 claim found on engineer ${engineerQid}`)
-      }
-    }
-
-    // Engineer: P110 (employer) gets reference P26 = front block QID (if employer claim exists)
-    if (frontBlockQid) {
-      const employerClaimGuid = await findClaimGuid(engineerQid, 'P110', null)
-      if (employerClaimGuid) {
-        await runStep(
-          `Add P26=${frontBlockQid} reference to engineer ${engineerQid} P110 claim`,
-          () => wbEdit.reference.set({
-            guid: employerClaimGuid,
-            snaks: { P26: frontBlockQid }
-          })
-        )
-        console.log(`Added P26=${frontBlockQid} reference to engineer ${engineerQid} P110 claim`)
-      }
-    }
-
-    // Each artist: P65 = Q24347 gets reference P26 = back block QID
-    for (const artistQid of artistQids) {
-      const artistClaimGuid = await findClaimGuid(artistQid, 'P65', 'Q24347')
-      if (artistClaimGuid) {
-        await runStep(
-          `Add P26=${backBlockQid} reference to artist ${artistQid} P65=Q24347 claim`,
-          () => wbEdit.reference.set({
-            guid: artistClaimGuid,
-            snaks: { P26: backBlockQid }
-          })
-        )
-        console.log(`Added P26=${backBlockQid} reference to artist ${artistQid} P65 claim`)
-      } else {
-        console.warn(`No P65=Q24347 claim found on artist ${artistQid}`)
-      }
-    }
+    // Statements + reference blocks on the engineer and every artist: member of
+    // (with role), part of project, street address, employer. Adds whatever is
+    // missing, so artists matched to existing items are covered too.
+    const personClaims = await ensurePeopleForCard(wbEdit, cardId, front, back)
+    skipped.push(...personClaims.errors)
 
     console.log(`Built ${created} collaborator relationships for ${cardId} (skipped ${skipped.length})`)
     res.json({ ok: true, created, skipped })
@@ -1006,6 +992,30 @@ router.post('/build-collaborators', async (req, res) => {
     console.error(`Failed to build collaborators for ${cardId}:`, err)
     res.status(500).json({ error: err.message || String(err) })
   }
+})
+
+// POST /api/wikibase/backfill-person-claims
+// Body: { dryRun = true, cardIds?: [...] }
+// Walks the cards that are already minted and adds the person statements and
+// reference blocks they are missing. Starts in the background and returns at
+// once; poll the status route. A dry run writes nothing.
+router.post('/backfill-person-claims', (req, res) => {
+  const { cardIds } = req.body || {}
+  const dryRun = req.body?.dryRun !== false
+  if (getBackfillStatus({ withActions: false }).running) {
+    return res.status(409).json({ error: 'A backfill is already running' })
+  }
+  const { wbEdit, username } = req.wbSession
+  console.log(`Backfill of person statements started by ${username} (${dryRun ? 'dry run' : 'WRITING'})`)
+  runBackfill({ wbEdit, dryRun, cardIds: Array.isArray(cardIds) ? cardIds : null, startedBy: username })
+    .then(status => console.log(`Backfill finished: ${status.writes} change(s) on ${status.cardsWithChanges} card(s), results ${JSON.stringify(status.results)}`))
+    .catch(err => console.error('Backfill failed to start:', err.message))
+  res.json({ ok: true, started: true, dryRun })
+})
+
+// GET /api/wikibase/backfill-person-claims/status
+router.get('/backfill-person-claims/status', (req, res) => {
+  res.json(getBackfillStatus({ withActions: req.query.actions !== '0' }))
 })
 
 export default router
